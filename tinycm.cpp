@@ -50,7 +50,14 @@ static void init_tables() {
 }
 
 // ---- the predictor ---------------------------------------------------------
-struct Slot { uint16_t p; uint16_t q; u8 n; u8 check; };   // P(1) slow, P(1) fast, times seen, hash check
+// A bucket holds the slots for up to 3 bits of a byte in one 64-byte cache
+// line, so each context costs 3 memory lookups per byte instead of 8.
+// Bits 0-2 of a byte use one bucket (7 tree nodes: 1+2+4), bits 3-5 a second,
+// bits 6-7 a third (3 nodes). Each slot: slow P(1), fast P(1), times seen.
+struct alignas(64) Bucket {
+    u8 check; u8 n[7]; uint16_t p[7]; uint16_t q[7]; u8 pad[28];
+    void reset(u8 c) { check = c; for (int k = 0; k < 7; k++) { n[k] = 0; p[k] = q[k] = 32768; } }
+};
 
 // APM ("adaptive probability map", also called SSE): a final correction stage.
 // For each context it learns a curve mapping "the mixer said p" to "the bit
@@ -73,9 +80,10 @@ struct Predictor {
     static const int INPUTS = 3 * ORDERS + 2;  // three per context, match model, bias
     static const int MINLEN = 6;               // bytes hashed to find a repeat
 
-    int bits;                                  // log2 of slots per context table
-    vector<Slot> table[ORDERS];
-    Slot* cur[ORDERS];
+    int bits;                                  // log2 of buckets per context table
+    vector<Bucket> table[ORDERS];
+    Bucket* bk[ORDERS];
+    int node = 0;                              // which slot in the bucket
     u32 ctx[ORDERS] = {};
 
     int in[INPUTS] = {};
@@ -100,8 +108,9 @@ struct Predictor {
     int pr = 2048;
     int rate[256];
 
-    explicit Predictor(int table_bits) : bits(table_bits) {
-        for (auto& t : table) t.assign(size_t(1) << bits, Slot{32768, 32768, 0, 0});
+    explicit Predictor(int table_bits) : bits(table_bits - 3) {
+        Bucket fresh; fresh.reset(0); memset(fresh.pad, 0, sizeof fresh.pad);
+        for (auto& t : table) t.assign(size_t(1) << bits, fresh);
         const int sets[MIX] = {256, 64, 2048, 512};
         for (int k = 0; k < MIX; k++) w[k].assign(size_t(sets[k]) * INPUTS, 65536 / 5);
         w2.assign(768 * (MIX + 1), 0);
@@ -115,18 +124,30 @@ struct Predictor {
     int match_bucket() const { return match_bit < 0 ? 0 : std::min(63, match_len); }
 
     void predict() {
+        int bitpos = 31 - __builtin_clz(c0);           // bits of this byte known so far
+        if (bitpos == 0 || bitpos == 3 || bitpos == 6) {
+            for (int i = 0; i < ORDERS; i++) {         // new bucket: hash context + known bits
+                u32 h = (ctx[i] + c0 * 0x9E3779B1u) * 0x2C1B3C6Du;
+                h ^= h >> 15; h *= 0x297A2D39u;
+                // Two-way: try a pair of adjacent buckets. On a miss, replace
+                // the one whose first slot has seen fewer bits.
+                Bucket* b = &table[i][(h >> (32 - bits)) & ~size_t(1)];
+                u8 c = u8(h) | 1;                      // 0 marks an empty bucket
+                if (b[0].check == c) bk[i] = &b[0];
+                else if (b[1].check == c) bk[i] = &b[1];
+                else { Bucket* v = b[0].n[0] <= b[1].n[0] ? &b[0] : &b[1]; v->reset(c); bk[i] = v; }
+            }
+        }
+        int j = bitpos >= 6 ? bitpos - 6 : bitpos >= 3 ? bitpos - 3 : bitpos;
+        node = (1 << j) - 1 + int(c0 & ((1u << j) - 1));
         for (int i = 0; i < ORDERS; i++) {
-            u32 h = (ctx[i] + c0 * 0x9E3779B1u) * 0x2C1B3C6Du;
-            h ^= h >> 15; h *= 0x297A2D39u;
-            u8 check = u8(h);
-            Slot* s = &table[i][h >> (32 - bits)];
-            if (s->check != check) *s = Slot{32768, 32768, 0, check};
-            cur[i] = s;
-            if (s->n == 0) { in[3*i] = in[3*i+1] = in[3*i+2] = 0; continue; }  // never seen: abstain
-            int p = s->p >> 4;
+            const Bucket* b = bk[i];
+            int n = b->n[node];
+            if (n == 0) { in[3*i] = in[3*i+1] = in[3*i+2] = 0; continue; }  // never seen: abstain
+            int p = b->p[node] >> 4;
             in[3*i] = stretch(p);
-            in[3*i+1] = (p - 2048) * std::min<int>(s->n, 16) / 16;  // trust grows with count
-            in[3*i+2] = stretch(s->q >> 4);
+            in[3*i+1] = (p - 2048) * std::min(n, 16) / 16;  // trust grows with count
+            in[3*i+2] = stretch(b->q[node] >> 4);
         }
         // Longest-repeat model: bet on whatever followed last time.
         match_bit = -1;
@@ -145,8 +166,7 @@ struct Predictor {
 
         // Layer 1: each mixer is a weighted sum of logits. Which weights it uses
         // depends on its context: the bits of this byte so far, the match
-        // length, or the previous byte plus bit position.
-        int bitpos = 31 - __builtin_clz(c0);
+        // length, the previous byte plus bit position, or character classes.
         sel[0] = int(c0);
         sel[1] = match_bucket();
         sel[2] = int((c8 & 255) << 3) | bitpos;
@@ -201,12 +221,13 @@ struct Predictor {
         for (int k = 0; k <= MIX; k++) v[k] += (x2[k] * e2 + 0x2000) >> 14;
         a1.update(bit); a2.update(bit);
         // Context models: move P(1) toward the bit, fast at first and then slower.
+        int target = bit ? 65535 : 0;
         for (int i = 0; i < ORDERS; i++) {
-            Slot* s = cur[i];
-            int target = bit ? 65535 : 0;
-            s->p = uint16_t(s->p + int((int64_t(target - s->p) * rate[s->n]) >> 16));
-            s->q = uint16_t(s->q + ((target - s->q) >> 2));
-            if (s->n < 255) s->n++;
+            Bucket* b = bk[i];
+            uint16_t& p = b->p[node]; uint16_t& q = b->q[node]; u8& n = b->n[node];
+            p = uint16_t(p + int((int64_t(target - p) * rate[n]) >> 16));
+            q = uint16_t(q + ((target - q) >> 2));
+            if (n < 255) n++;
         }
         if (match_bit >= 0) {
             uint16_t& q = match_p[match_bucket()];
@@ -309,7 +330,7 @@ static void write_file(const char* name, const vector<u8>& d) {
     bool ok = fwrite(d.data(), 1, d.size(), f) == d.size();
     if (fclose(f) != 0 || !ok) { fprintf(stderr, "write failed: %s\n", name); exit(1); }
 }
-// Bigger files get bigger tables: 2^20 to 2^24 slots, 8 tables, 4 bytes a slot.
+// Bigger files get bigger tables: 2^20 to 2^24 slots (in 7-slot, 64-byte buckets) per context.
 static int table_bits(u64 size) { int b = 20; while (b < 24 && (u64(1) << b) < size * 4) b++; return b; }
 
 int main(int argc, char** argv) {
