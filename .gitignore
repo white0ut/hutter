@@ -1,0 +1,4 @@
+tinycm
+*.tcm
+*.out
+data/
