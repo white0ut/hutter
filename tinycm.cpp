@@ -6,11 +6,12 @@
 //   look inside: ./tinycm peek input 300    (cost in bits of the last 300 bytes)
 //
 // How it fits together:
-//   1. 23 context models each guess P(next bit = 1) from a different context
+//   1. 26 context models each guess P(next bit = 1) from a different context
 //      (last 1 byte, last 2 bytes, ..., the current word, link nesting depth).
 //      Each gives the mixer four inputs: slow and fast probability, a
 //      count-weighted probability, and a run model (the byte that last
-//      followed this context). A match model bets on the longest repeat.
+//      followed this context). Two match models bet on earlier repeats
+//      (found by hashing the last 6 and the last 16 bytes).
 //   2. Two layers of mixers (small neural nets, trained online) combine the
 //      guesses, then APM stages correct the final probability.
 //   3. An arithmetic coder turns the final probability into bits.
@@ -83,30 +84,32 @@ struct APM {
 };
 
 struct Predictor {
-    static const int ORDERS = 23;              // see byte_done for the list of contexts
-    static const int INPUTS = 4 * ORDERS + 2;  // four per context, match model, bias
+    static const int ORDERS = 25;              // see byte_done for the list of contexts
+    static const int INPUTS = 4 * ORDERS + 3;  // four per context, match model, bias
     static const int MINLEN = 6;               // bytes hashed to find a repeat
 
     int bits;                                  // log2 of bucket pairs per context table
     vector<Pair> table[ORDERS];
     Bucket* bk[ORDERS];
     Bucket* bk0[ORDERS] = {};                  // this byte's first bucket (holds the run)
+    int found = 0;                             // byte-order contexts seen before (orders 1-6, 8, 10, 16)
     uint16_t run_p[ORDERS][16]; int run_bit[ORDERS] = {}, run_ix[ORDERS] = {};
     int node = 0;                              // which slot in the bucket
     u32 ctx[ORDERS] = {};
 
     int in[INPUTS] = {};
-    // Layer 1: four mixers, each picking its weight set by a different context.
-    static const int MIX = 5;
+    // Layer 1: six mixers, each picking its weight set by a different context.
+    static const int MIX = 6;
     vector<int> w[MIX];                        // 16.16 fixed point
     int sel[MIX] = {}, s[MIX] = {}, pm[MIX] = {};
-    // Layer 2: a small mixer that blends the four layer-1 outputs.
+    // Layer 2: a small mixer that blends the six layer-1 outputs.
     vector<int> w2; int x2[MIX + 1] = {}, s2 = 0, p2 = 2048, l2s = 0;
     APM a1{256}, a2{65536}, a3{1 << 18};
 
     vector<u8> hist;                           // everything seen so far
     vector<u32> last;                          // hash of recent bytes -> position
     u32 match_ptr = 0; int match_len = 0, match_bit = -1;
+    vector<u32> last2; u32 m2_ptr = 0; int m2_len = 0, m2_bit = -1; uint16_t m2_p[32];
     uint16_t match_p[64];
 
     u32 c0 = 1;                                // bits of the current byte so far
@@ -115,6 +118,7 @@ struct Predictor {
     u32 bracket_text = 0;
     u32 line_head = 0;
     u32 word = 0, prev_word = 0, pp_word = 0; u8 mark = 0;
+    vector<u32> wnext = vector<u32>(size_t(1) << 20);   // word that followed a word last time
     uint16_t ind1[256] = {}; vector<uint16_t> ind2 = vector<uint16_t>(65536);
     size_t line_start = 0, prev_line_start = 0;
     int pr = 2048;
@@ -123,11 +127,13 @@ struct Predictor {
     explicit Predictor(int table_bits) : bits(table_bits - 3) {
         Pair fresh; for (auto& b : fresh.b) b.reset(0);
         for (auto& t : table) t.assign(size_t(1) << bits, fresh);
-        const int sets[MIX] = {256, 64, 2048, 512, 2048};
+        const int sets[MIX] = {256, 64, 2048, 512, 2048, 2560};
         for (int k = 0; k < MIX; k++) w[k].assign(size_t(sets[k]) * INPUTS, 65536 / 5);
         w2.assign(768 * (MIX + 1), 0);
         for (int c = 0; c < 768; c++) for (int k = 0; k < MIX; k++) w2[c * (MIX + 1) + k] = 65536 / MIX;
         last.assign(size_t(1) << 20, 0);
+        last2.assign(size_t(1) << 22, 0);
+        for (auto& p : m2_p) p = 49152;
         for (auto& r : run_p) for (auto& x : r) x = 49152;
         for (auto& p : match_p) p = 49152;
         for (int i = 0; i < 256; i++) rate[i] = 65536 / (i + 2);
@@ -146,10 +152,12 @@ struct Predictor {
                 // miss, replace the one whose first slot has seen fewer bits.
                 Bucket* b = table[i][h >> (32 - bits)].b;
                 u8 c = u8(h) | 1;                      // 0 marks an empty bucket
+                if (bitpos == 0 && i == 0) found = 0;
+                bool hit = true;
                 if (b[0].check == c) bk[i] = &b[0];
                 else if (b[1].check == c) bk[i] = &b[1];
-                else { Bucket* v = b[0].n[0] <= b[1].n[0] ? &b[0] : &b[1]; v->reset(c); bk[i] = v; }
-                if (bitpos == 0) bk0[i] = bk[i];
+                else { hit = false; Bucket* v = b[0].n[0] <= b[1].n[0] ? &b[0] : &b[1]; v->reset(c); bk[i] = v; }
+                if (bitpos == 0) { bk0[i] = bk[i]; if (hit && (i < 6 || i == 11 || i == 16 || i == 17)) found++; }
             }
         }
         int j = bitpos >= 6 ? bitpos - 6 : bitpos >= 3 ? bitpos - 3 : bitpos;
@@ -186,15 +194,28 @@ struct Predictor {
         }
         in[4*ORDERS] = m;
         in[4*ORDERS+1] = 256;
+        // Second match model (repeats of 16+ bytes).
+        m2_bit = -1; in[4*ORDERS+2] = 0;
+        if (m2_len > 0) {
+            u32 expect = hist[m2_ptr] | 256u;
+            int left = 8 - (31 - __builtin_clz(c0));
+            if ((expect >> left) == c0) {
+                m2_bit = (expect >> (left - 1)) & 1;
+                int m2 = stretch(m2_p[std::min(31, m2_len >> 4)] >> 4);
+                in[4*ORDERS+2] = m2_bit ? m2 : -m2;
+            }
+        }
 
         // Layer 1: each mixer is a weighted sum of logits. Which weights it uses
         // depends on its context: the bits of this byte so far, the match
-        // length, the previous byte plus bit position, or character classes.
+        // length, the previous byte plus bit position, character classes,
+        // nesting state, or how many high-order contexts were seen before.
         sel[0] = int(c0);
         sel[1] = match_bucket();
         sel[2] = int((c8 & 255) << 3) | bitpos;
         sel[3] = (cclass(u8(c8)) * 8 + cclass(u8(c8 >> 8))) * 8 + bitpos;
         sel[4] = ((std::min(depth_link, 3) * 4 + std::min(depth_tmpl, 3)) * 16 + (mark & 15)) * 8 + bitpos;
+        sel[5] = found * 256 + int(c0);
         for (int k = 0; k < MIX; k++) {
             const int* wk = &w[k][size_t(sel[k]) * INPUTS];
             int64_t x = 0;
@@ -203,7 +224,7 @@ struct Predictor {
             pm[k] = squash(s[k]);
             x2[k] = s[k];
         }
-        // Layer 2: blend the four opinions.
+        // Layer 2: blend the six opinions.
         x2[MIX] = 256;
         l2s = int(c0) + 256 * (match_bit + 1);
         const int* v = &w2[l2s * (MIX + 1)];
@@ -235,7 +256,7 @@ struct Predictor {
     void update(int bit) {
         // Mixer: gradient descent on coding cost. The gradient is (error * input),
         // the same as for softmax with cross-entropy loss.
-        static const int lr1[MIX] = {6, 4, 4, 4, 4};
+        static const int lr1[MIX] = {3, 2, 2, 2, 2, 2};
         // Learning-rate schedule: 4x at the start, falling toward 1x as data accumulates.
         int lr_boost = 16 + int((u64(48) << 20) / ((u64(1) << 20) + hist.size()));
         for (int k = 0; k < MIX; k++) {
@@ -267,6 +288,10 @@ struct Predictor {
                 else { r->run_byte = c; r->run_cnt = 1; }
             }
         }
+        if (m2_bit >= 0) {
+            uint16_t& r = m2_p[std::min(31, m2_len >> 4)];
+            if (m2_bit == bit) r += (65535 - r) >> 6; else r -= r >> 6;
+        }
         if (match_bit >= 0) {
             uint16_t& q = match_p[match_bucket()];
             if (match_bit == bit) q += (65535 - q) >> 6; else q -= q >> 6;
@@ -277,6 +302,7 @@ struct Predictor {
     }
 
     void byte_done(u8 c) {
+        if (m2_len > 0 && hist[m2_ptr] == c) { m2_len = std::min(m2_len + 1, 65535); m2_ptr++; } else m2_len = 0;
         if (match_len > 0 && hist[match_ptr] == c) { match_len = std::min(match_len + 1, 65535); match_ptr++; }
         else match_len = 0;
         hist.push_back(c);
@@ -292,12 +318,23 @@ struct Predictor {
             }
             last[mh] = u32(hist.size());
         }
+        if (hist.size() >= 16) {
+            u64 h = 0; size_t n = hist.size();
+            for (size_t k = 1; k <= 16; k++) h = (h + hist[n - k] + 1) * 0x9E3779B97F4A7C15ull;
+            u32 slot = u32(h >> 42);
+            if (m2_len == 0 && last2[slot]) {
+                m2_ptr = last2[slot];
+                while (m2_len < 1000 && u32(m2_len) < m2_ptr && hist[m2_ptr - 1 - m2_len] == hist[n - 1 - m2_len]) m2_len++;
+                if (m2_len < 16) m2_len = 0;
+            }
+            last2[slot] = u32(n);
+        }
 
         u8 l = (c >= 'A' && c <= 'Z') ? c + 32 : c;
         if ((l >= 'a' && l <= 'z') || c >= 128) word = (word + l + 1) * 0x2F0B4C47u;
-        else if (word) { pp_word = prev_word; prev_word = word; word = 0; }
+        else if (word) { pp_word = prev_word; prev_word = word; word = 0; wnext[pp_word >> 12] = prev_word; }
 
-        // ---- contexts for the next byte (22 in all) ----
+        // ---- contexts for the next byte (26 in all) ----
         // 0-5: the last 1 to 6 bytes.
         for (int i = 0; i < 6; i++) {
             u64 k = c8 & ((u64(1) << (8 * (i + 1))) - 1);
@@ -340,6 +377,10 @@ struct Predictor {
         ctx[21] = bracket_text * 0x9E3779B1u + 62;
         // 22: the first two bytes of the line (list *, heading ==, table |) plus the current word.
         ctx[22] = (word + line_head * 0x9E3779B1u + c) * 0x2C1B3C6Du + 71;
+        // 23: skip-gram, the current word plus the word two back.
+        ctx[23] = (word * 0x2545F491u + pp_word * 0x9E3779B1u + c) * 0x85EBCA6Bu + 81;
+        // 24: word indirect, the word that followed the previous word last time, plus the current partial word.
+        ctx[24] = (wnext[prev_word >> 12] * 0x2545F491u + word * 0x9E3779B1u + c) * 0x27D4EB2Fu + 91;
         // 9: column, the byte above in the previous line (wiki tables, lists).
         if (c == '\n') { prev_line_start = line_start; line_start = hist.size(); }
         size_t col = hist.size() - line_start;
@@ -394,7 +435,7 @@ static void write_file(const char* name, const vector<u8>& d) {
 }
 // Bigger files get bigger tables. Memory per context is 8 * 2^b bytes, in 2^(b-3)
 // 64-byte pairs of 7-slot buckets: about 1.75 * 2^b slots.
-static int table_bits(u64 size) { int b = 20; while (b < 23 && (u64(1) << b) < size * 4) b++; return b; }
+static int table_bits(u64 size) { int b = 20; while (b < 24 && (u64(1) << b) < size * 4) b++; return b; }
 
 int main(int argc, char** argv) {
     init_tables();

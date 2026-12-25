@@ -33,8 +33,10 @@ head -c 10000000 data/enwik8 > data/enwik7
 
 ## How it works
 
-1. **Context models** (23): orders 0 to 6, 8, 10 and 16, word
-   unigram/bigram/trigram, order 2 plus the previous word, a sparse context
+1. **Context models** (26): orders 0 to 6, 8, 10 and 16, word
+   unigram/bigram/trigram, a word skip-gram (current word plus the one two
+   back), a word indirect context (the word that followed the previous word
+   last time), order 2 plus the previous word, a sparse context
    (the two bytes before the last), the byte above in the previous line, two
    indirect contexts (what followed this byte or these two bytes last time),
    and Wikipedia-structure contexts: last markup character plus word, nesting
@@ -50,15 +52,18 @@ head -c 10000000 data/enwik8 > data/enwik7
    **Run model:** the first bucket of each byte also remembers the last byte
    that followed this context and how many times in a row. While that byte
    still fits the bits seen so far, it bets on its next bit (a fourth input).
-2. **Match model**: finds the longest earlier repeat and bets on the bit that
-   followed it, more confidently the longer the match.
-3. **Mixer, layer 1**: five one-layer networks over the logits, with weights
+2. **Match models**: two of them find earlier repeats (by hashing the last 6
+   and the last 16 bytes) and bet on the bit that followed, more confidently
+   the longer the match.
+3. **Mixer, layer 1**: six one-layer networks over the logits, with weights
    chosen by (a) the partial byte, (b) the match length, (c) the previous byte
    plus bit position, (d) character classes of the last two bytes plus bit
-   position, (e) nesting depth, last markup character and bit position.
+   position, (e) nesting depth, last markup character and bit position,
+   (f) how many of the order 1-6/8/10/16 contexts were seen before, plus the
+   partial byte.
    Trained online by gradient descent on coding cost. The learning rate starts
    at 4x and decays toward 1x as data accumulates.
-4. **Mixer, layer 2**: blends the five, with weights chosen by the partial byte
+4. **Mixer, layer 2**: blends the six, with weights chosen by the partial byte
    and the match model's prediction.
 5. **APM/SSE**: final correction curves, by partial byte, by last two bytes,
    and by last three bytes.
@@ -80,12 +85,13 @@ Sizes in bytes. Speed is single-core compression on the test machine.
 | v8: + orders 10/16, nesting, link text, order 2 + word, 3-byte APM | 221,373 | 2,033,133 | 19,163,437* | ~7 s/MB |
 | v9: + nesting mixer, line-start context, slower decaying learning rate | 219,645 | 1,999,253 | 18,731,434* | ~8.5 s/MB |
 | v10: 32-byte buckets (2x slots, same memory), run model, count/fast-rate tweaks | 217,096 | | 18,476,767 | ~8.5 s/MB |
+| v11: + seen-before mixer, skip-gram, word indirect, 2nd match model, layer-1 rate {3,2} | 216,183 | | 17,993,266 | ~12 s/MB |
 
 \* v6, v8 and v9 enwik8 were compressed only; their round trips were checked
 on enwik6 and enwik7. (v8's enwik8 decompression was killed for lack of
 memory while other experiments ran alongside it; v9's was skipped because v10
 replaced it.)
-v3, v5, v7 and v10 were round-trip checked on all of enwik8.
+v3, v5, v7, v10 and v11 were round-trip checked on all of enwik8.
 
 For scale on enwik8: zip is 35.0MB and bzip2 is 29.0MB (from the benchmark's
 test data page), and the 2017 enwik8 Hutter Prize record was 15.28MB in total.
@@ -108,6 +114,9 @@ test data page), and the 2017 enwik8 Hutter Prize record was 15.28MB in total.
 - More sparse contexts (byte 3 back, bytes 3-4 back, bytes 1 and 3): worse.
 - Context for the current XML tag name: worse.
 - Word length and first letter: -0.04%, not worth the slot.
+- The seen-before count as a layer-2 selector or an APM key: no change (it
+  only helps as a layer-1 mixer selector).
+- A 4-byte APM: worse than the 3-byte one.
 
 ## Lessons so far
 
@@ -125,11 +134,18 @@ test data page), and the 2017 enwik8 Hutter Prize record was 15.28MB in total.
 
 ## Ideas to try
 
-- Bit-history states (paq-style state machines) instead of plain probabilities.
-- Capital-letter and dictionary preprocessing, as the record holders use.
-- More mixer selectors, and a larger APM chain.
-- Speed: prefetch the next bucket for both possible values of the next bit.
-  The prize allows roughly 49 hours for enwik9 on one laptop core, 10GB RAM
-  and no GPU. At ~5 s/MB this would take about 1.3 hours, so there is ~35x
-  headroom to spend on more models.
-- A small learned model (LSTM or tiny transformer) as one more mixer input.
+Queued (tested on 10MB, not yet run on enwik8):
+- Final blend `(p2 + 3*q2 + 4*q3) / 8`, dropping the partial-byte APM: -0.19%.
+
+Bigger levers:
+- **Table size.** enwik9 is 10x enwik8, and table size already mattered at
+  10MB. The prize allows 10GB; v11 uses about 3.4GB. Try 2^25 and 2^26 slot
+  tables on a machine with the RAM.
+- **Dictionary preprocessing**, as the record holders do: replace frequent
+  words with short codes before modeling. (A plain capital-letter escape was
+  tested and hurt; a real dictionary transform needs contexts built for it.)
+- **An LSTM or small transformer as one more mixer input.** This is the core of
+  cmix and the recent records. Expensive, but the time budget allows ~49 hours
+  for enwik9 and this runs at about 3.4 hours.
+- More Wikipedia-structure contexts: these gave the biggest single wins.
+- Prefetch the next bucket for both possible values of the next bit.
