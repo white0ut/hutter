@@ -33,24 +33,35 @@ head -c 10000000 data/enwik8 > data/enwik7
 
 ## How it works
 
-1. **Context models** (16): orders 0 to 6 and 8, word unigram/bigram/trigram,
-   a sparse context (the two bytes before the last), the byte above in the
-   previous line, two indirect contexts (what followed this byte or these two
-   bytes last time), and a markup context (last `[ { < | =` plus the word).
-   Each is a hashed table of 64-byte buckets. One bucket holds the slots for
+1. **Context models** (23): orders 0 to 6, 8, 10 and 16, word
+   unigram/bigram/trigram, order 2 plus the previous word, a sparse context
+   (the two bytes before the last), the byte above in the previous line, two
+   indirect contexts (what followed this byte or these two bytes last time),
+   and Wikipedia-structure contexts: last markup character plus word, nesting
+   depth inside `[[links]]` and `{{templates}}` (with the word, and with the
+   last two bytes), the text since the last `[ { |`, and the first two bytes
+   of the line plus the word. The full list is commented in `byte_done`.
+   Each is a hashed table of 32-byte buckets. One bucket holds the slots for
    3 bits of a byte (a 7-node bit tree), so a context costs 3 memory lookups
-   per byte instead of 8. Buckets are two-way: a new context replaces the
-   less-used of a pair. A slot holds a slow and a fast bit probability plus a
-   count, and gives the mixer three inputs.
+   per byte instead of 8. Two buckets share a 64-byte cache line as a two-way
+   pair: a new context replaces the less-used one. A slot holds a slow 16-bit
+   and a fast 8-bit bit probability plus a count, and gives the mixer three
+   inputs.
+   **Run model:** the first bucket of each byte also remembers the last byte
+   that followed this context and how many times in a row. While that byte
+   still fits the bits seen so far, it bets on its next bit (a fourth input).
 2. **Match model**: finds the longest earlier repeat and bets on the bit that
    followed it, more confidently the longer the match.
-3. **Mixer, layer 1**: four one-layer networks over the logits, with weights
+3. **Mixer, layer 1**: five one-layer networks over the logits, with weights
    chosen by (a) the partial byte, (b) the match length, (c) the previous byte
    plus bit position, (d) character classes of the last two bytes plus bit
-   position. Trained online by gradient descent on coding cost.
-4. **Mixer, layer 2**: blends the four, with weights chosen by the partial byte
+   position, (e) nesting depth, last markup character and bit position.
+   Trained online by gradient descent on coding cost. The learning rate starts
+   at 4x and decays toward 1x as data accumulates.
+4. **Mixer, layer 2**: blends the five, with weights chosen by the partial byte
    and the match model's prediction.
-5. **APM/SSE**: final correction curves, by partial byte and by last two bytes.
+5. **APM/SSE**: final correction curves, by partial byte, by last two bytes,
+   and by last three bytes.
 6. **Arithmetic coder**: 32-bit, carryless.
 
 ## Results
@@ -66,9 +77,15 @@ Sizes in bytes. Speed is single-core compression on the test machine.
 | v5: + 4th mixer, indirect, markup, count cap 255 | 224,223 | 2,071,756 | 19,667,374 | ~8 s/MB |
 | v6: + word trigram, match-aware layer 2 | 223,632 | 2,062,724 | 19,587,984* | ~10 s/MB |
 | v7: 64-byte two-way buckets (cache layout) | 223,567 | 2,061,215 | 19,484,488 | ~4.7 s/MB |
+| v8: + orders 10/16, nesting, link text, order 2 + word, 3-byte APM | 221,373 | 2,033,133 | 19,163,437* | ~7 s/MB |
+| v9: + nesting mixer, line-start context, slower decaying learning rate | 219,645 | 1,999,253 | 18,731,434* | ~8.5 s/MB |
+| v10: 32-byte buckets (2x slots, same memory), run model, count/fast-rate tweaks | 217,096 | | 18,476,767 | ~8.5 s/MB |
 
-\* v6 enwik8 was compressed only; its round trip was checked on enwik6 and enwik7.
-v3, v5 and v7 were round-trip checked on all of enwik8.
+\* v6, v8 and v9 enwik8 were compressed only; their round trips were checked
+on enwik6 and enwik7. (v8's enwik8 decompression was killed for lack of
+memory while other experiments ran alongside it; v9's was skipped because v10
+replaced it.)
+v3, v5, v7 and v10 were round-trip checked on all of enwik8.
 
 For scale on enwik8: zip is 35.0MB and bzip2 is 29.0MB (from the benchmark's
 test data page), and the 2017 enwik8 Hutter Prize record was 15.28MB in total.
@@ -87,6 +104,24 @@ test data page), and the 2017 enwik8 Hutter Prize record was 15.28MB in total.
 - An APM keyed by the previous byte: no change.
 - Float mixer laid out for 8-wide SIMD: 2% faster at most. Time goes to
   memory waits, not mixer math.
+- A context keyed by the byte the match model expects: +0.08%, worse.
+- More sparse contexts (byte 3 back, bytes 3-4 back, bytes 1 and 3): worse.
+- Context for the current XML tag name: worse.
+- Word length and first letter: -0.04%, not worth the slot.
+
+## Lessons so far
+
+- Tune on 10MB, not 1MB. On 1MB the original learning rates looked best; on
+  10MB a quarter of that rate was 1.3% better. Small files reward fast
+  learning, big ones reward stable weights, hence the decaying schedule.
+- The biggest single wins come from Wikipedia's structure, not generic
+  contexts: link/template nesting alone was -0.73%.
+- Adding inputs is not free. Weak contexts dilute the mixer and can make
+  things worse.
+- Table size matters even at 10MB: halving the tables cost 0.7%. Packing the
+  fast probability into 8 bits fit twice the slots in the same memory, worth
+  0.84%. The prize machine allows 10GB, so enwik9 should get bigger tables than
+  this 7GB test box can hold.
 
 ## Ideas to try
 
